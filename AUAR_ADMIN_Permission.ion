@@ -240,10 +240,6 @@ bool  serialDerived = false;
 char  chipIdHex[17] = "";
 char  pendantName[NAME_MAX + 1] = "";       // "" = unnamed -> DEFAULT_NAME
 
-// VBAT reads high while charging; CHGOFS <mV> takes that back off.
-// 0 = off, so the battery reading is unchanged until you set it.
-int   chargeOffsetMv = 0;
-
 // Power state, as the charge LED shows it: on battery / charging / full.
 #define POWER_BAT  0
 #define POWER_CHG  1
@@ -306,13 +302,6 @@ bool load_bonded_flag() { uint8_t b = 0; return fs_read_small("/bonded.cfg", &b,
 
 void load_lock() { uint8_t b = 0; lockEnabled = fs_read_small("/lock.cfg", &b, 1) == 1 && b == 1; }
 void save_lock(bool v) { uint8_t b = v ? 1 : 0; fs_write_small("/lock.cfg", &b, 1); }
-
-void load_charge_offset()
-{
-    uint8_t b[2];
-    if (fs_read_small("/chgofs.cfg", b, 2) == 2) chargeOffsetMv = b[0] | (b[1] << 8);
-    if (chargeOffsetMv < 0 || chargeOffsetMv > 400) chargeOffsetMv = 0;
-}
 
 const char* advertisedName() { return pendantName[0] ? pendantName : DEFAULT_NAME; }
 
@@ -601,118 +590,21 @@ void aes_ecb_encrypt(const uint8_t key[16], const uint8_t in[16], uint8_t out[16
 // ================================================================
 // BATTERY
 // ================================================================
-// volatile uint8_t lastBatteryPercent = 0;   
-// static bool batteryFullLatched = false;    
-
-
-
-
 
 volatile uint8_t lastBatteryPercent = 0;   
 static bool batteryFullLatched = false;    
 
-// uint8_t getBatteryPercentage()
-// {
-//     digitalWrite(VBAT_ENABLE, LOW);   // divider circuit close karo
-//     delayMicroseconds(200);
+// FULL FIX: BQ25101 charge poora hone par cell ~4.19 V par rukta hai (charger
+// ki tolerance + ADC calibration), 4.20 V tak nahi pahunchta - isliye pehle
+// 98-99% par atak jaata tha. Is voltage ya usse upar = 100%.
+#define BATTERY_FULL_VOLTAGE   4.18f
 
-//     uint32_t currentSum = 0;
-//     for (int i = 0; i < 15; i++)
-//     {
-//         currentSum += analogRead(PIN_VBAT);
-//         delayMicroseconds(500);
-//     }
-
-//     uint16_t currentAverageSample = currentSum / 15;
-
-//     adcSamplesHistory[historyIndex] = currentAverageSample;
-//     historyIndex = (historyIndex + 1) % FILTER_SAMPLES;
-//     if (historyIndex == 0) historyFull = true;
-
-//     uint32_t totalHistorySum = 0;
-//     int samplesCount = historyFull ? FILTER_SAMPLES : historyIndex;
-//     if (samplesCount <= 0) samplesCount = 1;
-
-//     for (int i = 0; i < samplesCount; i++)
-//     {
-//         totalHistorySum += adcSamplesHistory[i];
-//     }
-
-//     float rawValue = (float)totalHistorySum / samplesCount;
-
-
-// const float ADC_REF_VOLTAGE = 3.6f;
-// const float DIVIDER_RATIO   = 2.9608f;
-// const float ADC_CALIBRATION = 1.022f;
-
-
-//     float pinVoltage = ((rawValue * ADC_REF_VOLTAGE) / 4095.0f) * ADC_CALIBRATION;
-//     float batteryVoltage = pinVoltage * DIVIDER_RATIO;
-
-//     // ADDED: CHGOFS <mV> - while the charger pushes current in, VBAT reads
-//     // above the cell's resting voltage. 0 (default) = no correction.
-//     if (chargeOffsetMv > 0 && isVbusPresent() && digitalRead(CHG_STAT_PIN) == LOW)
-//     {
-//         batteryVoltage -= chargeOffsetMv / 1000.0f;
-//     }
-
-//     int percentage;
-
-//     if (batteryVoltage >= 4.20f) percentage = 100;
-//     else if (batteryVoltage >= 4.15f) percentage = 95 + (int)(((batteryVoltage - 4.15f) / 0.05f) * 5.0f);
-//     else if (batteryVoltage >= 4.10f) percentage = 90 + (int)(((batteryVoltage - 4.10f) / 0.05f) * 5.0f);
-//     else if (batteryVoltage >= 4.00f) percentage = 80 + (int)(((batteryVoltage - 4.00f) / 0.10f) * 10.0f);
-//     else if (batteryVoltage >= 3.90f) percentage = 65 + (int)(((batteryVoltage - 3.90f) / 0.10f) * 15.0f);
-//     else if (batteryVoltage >= 3.80f) percentage = 45 + (int)(((batteryVoltage - 3.80f) / 0.10f) * 20.0f);
-//     else if (batteryVoltage >= 3.70f) percentage = 25 + (int)(((batteryVoltage - 3.70f) / 0.10f) * 20.0f);
-//     else if (batteryVoltage >= 3.60f) percentage = 10 + (int)(((batteryVoltage - 3.60f) / 0.10f) * 15.0f);
-//     else if (batteryVoltage >= 3.30f) percentage = (int)(((batteryVoltage - 3.30f) / 0.30f) * 10.0f);
-//     else percentage = 0;
-
-//     if (percentage > 100) percentage = 100;
-//     if (percentage < 0) percentage = 0;
-
-//     // Charger laga hone par ek baar 100% reach ho jaaye to usi charge
-//     // session ke andar latch kar do — warna ADC/voltage noise ki wajah
-//     // se 100% se 99%/98% par bounce karta rehta hai jabki charger
-//     // abhi bhi laga hua hai. Charger nikalte hi latch reset ho jaata
-//     // hai taaki agli baar sahi se fresh reading le.
-//     bool vbusPresentNow = isVbusPresent();
-
-//     if (!vbusPresentNow)
-//     {
-//         batteryFullLatched = false;
-//     }
-//     else if (percentage >= 100)
-//     {
-//         batteryFullLatched = true;
-//     }
-
-//     if (batteryFullLatched && vbusPresentNow)
-//     {
-//         percentage = 100;
-//     }
-
-//     digitalWrite(VBAT_ENABLE, HIGH);  // divider band karke leakage current bachao
-
-//     Serial.printf(
-//         "[BATTERY] Raw ADC: %.1f | Battery: %.2fV | %d%%\n",
-//         rawValue, batteryVoltage, percentage
-//     );
-
-//     lastBatteryPercent = (uint8_t)percentage;
-
-//     return (uint8_t)percentage;
-// }
-
-
-
-
-
-
-
-
-
+// FULL FIX: charger (BQ25101) khud batata hai ki charge poora hua: USB laga ho
+// aur STAT pin HIGH ho. Itni baar lagatar (10 s wali reading) aisa dikhe aur
+// voltage kam se kam CHARGER_DONE_MIN_V ho, tab 100% latch karo.
+#define CHARGER_DONE_READS     2
+#define CHARGER_DONE_MIN_V     4.10f
+static uint8_t chargerDoneCount = 0;
 
 uint8_t getBatteryPercentage()
 {
@@ -754,8 +646,8 @@ const float ADC_CALIBRATION = 1.022f;
 
     int percentage;
 
-    if (batteryVoltage >= 4.20f) percentage = 100;
-    else if (batteryVoltage >= 4.15f) percentage = 95 + (int)(((batteryVoltage - 4.15f) / 0.05f) * 5.0f);
+    if (batteryVoltage >= BATTERY_FULL_VOLTAGE) percentage = 100;
+    else if (batteryVoltage >= 4.15f) percentage = 95 + (int)(((batteryVoltage - 4.15f) / (BATTERY_FULL_VOLTAGE - 4.15f)) * 5.0f);
     else if (batteryVoltage >= 4.10f) percentage = 90 + (int)(((batteryVoltage - 4.10f) / 0.05f) * 5.0f);
     else if (batteryVoltage >= 4.00f) percentage = 80 + (int)(((batteryVoltage - 4.00f) / 0.10f) * 10.0f);
     else if (batteryVoltage >= 3.90f) percentage = 65 + (int)(((batteryVoltage - 3.90f) / 0.10f) * 15.0f);
@@ -775,11 +667,24 @@ const float ADC_CALIBRATION = 1.022f;
     // hai taaki agli baar sahi se fresh reading le.
     bool vbusPresentNow = isVbusPresent();
 
+    // FULL FIX: charger ne "charge complete" bola (USB + STAT HIGH)?
+    bool chargerSaysDone = vbusPresentNow &&
+                           digitalRead(CHG_STAT_PIN) == HIGH &&
+                           batteryVoltage >= CHARGER_DONE_MIN_V;
+    if (chargerSaysDone)
+    {
+        if (chargerDoneCount < 255) chargerDoneCount++;
+    }
+    else
+    {
+        chargerDoneCount = 0;
+    }
+
     if (!vbusPresentNow)
     {
         batteryFullLatched = false;
     }
-    else if (percentage >= 100)
+    else if (percentage >= 100 || chargerDoneCount >= CHARGER_DONE_READS)
     {
         batteryFullLatched = true;
     }
@@ -800,9 +705,6 @@ const float ADC_CALIBRATION = 1.022f;
 
     return (uint8_t)percentage;
 }
-
-
-
 
 
 // ================================================================
@@ -1214,7 +1116,6 @@ void stop_pdm()
 //   ID?                 every identifier as one JSON line
 //   NAME <text> | NAME- advertised name / back to default
 //   LOCK ON|OFF|?       secure link (applied at next boot)
-//   CHGOFS <mV>         VBAT correction while charging (0..400)
 //   UNBOND              forget every bonded phone
 //   REBOOT              restart
 // ================================================================
@@ -1403,17 +1304,6 @@ void handleSerialProvisioning()
             continue;
         }
 
-        if (line.startsWith("CHGOFS ") || line.startsWith("chgofs "))
-        {
-            int mv = line.substring(7).toInt();
-            if (mv < 0 || mv > 400) { Serial.println("CHGOFS: range 0..400 mV"); continue; }
-            chargeOffsetMv = mv;
-            uint8_t b[2] = { (uint8_t)(mv & 0xFF), (uint8_t)(mv >> 8) };
-            fs_write_small("/chgofs.cfg", b, 2);
-            Serial.printf("CHGOFS: %d mV\n", mv);
-            continue;
-        }
-
         if (line.equalsIgnoreCase("UNBOND"))
         {
             clear_all_bonds("serial UNBOND");
@@ -1463,7 +1353,6 @@ void setup_ble()
     // ADDED: the name given over USB (NAME ...), else DEFAULT_NAME.
     load_name();
     load_lock();
-    load_charge_offset();
     read_chip_id();
     Bluefruit.setName(advertisedName());
 
@@ -2211,4 +2100,3 @@ void loop()
 
     delay(10);
 }
-
