@@ -43,6 +43,15 @@ volatile bool statusOnConnectPending = false;   // ADDED: first STATUS after con
 
 #define AUDIO_CHUNK_PAYLOAD 244   // was 90: 3 notifications per 512-byte chunk instead of 6 (AuraONE throughput fix 2026-12-05)
 
+// AUDIO FIX (2026-12-11): every AUDIO notification starts with one sequence
+// byte (wraps at 255); the PCM follows from byte 1. The AuraONE app reads the
+// STATUS characteristic as "protocol v2" and then ALWAYS strips byte 0 of each
+// audio notification. Without this byte the app threw away one real audio
+// byte per packet, the 16-bit samples slid out of line and every recording
+// was noise: no live transcript, "no speech" on the server.
+#define AUDIO_SEQ_HEADER 1
+volatile uint8_t audioSeq = 0;
+
 
 // ================================================================
 // BATTERY SERVICE (Adafruit's built-in Battery Service helper)
@@ -145,7 +154,12 @@ volatile bool wakeRequested = false;
 #define TOUCH_ACTIVE HIGH
 
 volatile bool touchWakeArmed = true;
-volatile bool touchControlEnabled = false;   
+// TAP FIX (2026-12-11): ON by default and saved in /touch.cfg. This sketch
+// has the STATUS characteristic, so the AuraONE app treats it as v2+ firmware
+// and NO LONGER sends TOUCH_ON on connect (it expects the pendant to remember
+// it). With the old default (false, not saved) every double tap was thrown
+// away after each boot. TOUCH_OFF from the app is still obeyed and saved.
+volatile bool touchControlEnabled = true;
 unsigned long lastTouchEvent = 0;
 const unsigned long TOUCH_DEBOUNCE_MS = 300;
 
@@ -240,6 +254,10 @@ bool  serialDerived = false;
 char  chipIdHex[17] = "";
 char  pendantName[NAME_MAX + 1] = "";       // "" = unnamed -> DEFAULT_NAME
 
+// VBAT reads high while charging; CHGOFS <mV> takes that back off.
+// 0 = off, so the battery reading is unchanged until you set it.
+int   chargeOffsetMv = 0;
+
 // Power state, as the charge LED shows it: on battery / charging / full.
 #define POWER_BAT  0
 #define POWER_CHG  1
@@ -302,6 +320,21 @@ bool load_bonded_flag() { uint8_t b = 0; return fs_read_small("/bonded.cfg", &b,
 
 void load_lock() { uint8_t b = 0; lockEnabled = fs_read_small("/lock.cfg", &b, 1) == 1 && b == 1; }
 void save_lock(bool v) { uint8_t b = v ? 1 : 0; fs_write_small("/lock.cfg", &b, 1); }
+
+void load_charge_offset()
+{
+    uint8_t b[2];
+    if (fs_read_small("/chgofs.cfg", b, 2) == 2) chargeOffsetMv = b[0] | (b[1] << 8);
+    if (chargeOffsetMv < 0 || chargeOffsetMv > 400) chargeOffsetMv = 0;
+}
+
+// TAP FIX: touch pad on/off survives a reboot (no file = ON).
+void load_touch_config()
+{
+    uint8_t b = 1;
+    touchControlEnabled = (fs_read_small("/touch.cfg", &b, 1) == 1) ? (b != 0) : true;
+}
+void save_touch_config(bool v) { uint8_t b = v ? 1 : 0; fs_write_small("/touch.cfg", &b, 1); }
 
 const char* advertisedName() { return pendantName[0] ? pendantName : DEFAULT_NAME; }
 
@@ -592,7 +625,7 @@ void aes_ecb_encrypt(const uint8_t key[16], const uint8_t in[16], uint8_t out[16
 // ================================================================
 
 volatile uint8_t lastBatteryPercent = 0;   
-static bool batteryFullLatched = false;    
+static bool batteryFullLatched = false;
 
 // FULL FIX: BQ25101 charge poora hone par cell ~4.19 V par rukta hai (charger
 // ki tolerance + ADC calibration), 4.20 V tak nahi pahunchta - isliye pehle
@@ -643,6 +676,13 @@ const float ADC_CALIBRATION = 1.022f;
 
     float pinVoltage = ((rawValue * ADC_REF_VOLTAGE) / 4095.0f) * ADC_CALIBRATION;
     float batteryVoltage = pinVoltage * DIVIDER_RATIO;
+
+    // ADDED: CHGOFS <mV> - while the charger pushes current in, VBAT reads
+    // above the cell's resting voltage. 0 (default) = no correction.
+    if (chargeOffsetMv > 0 && isVbusPresent() && digitalRead(CHG_STAT_PIN) == LOW)
+    {
+        batteryVoltage -= chargeOffsetMv / 1000.0f;
+    }
 
     int percentage;
 
@@ -826,6 +866,7 @@ void text_write_callback(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* dat
     if (value.equalsIgnoreCase("TOUCH_ON"))
     {
         touchControlEnabled = true;
+        save_touch_config(true);   // TAP FIX: remembered across reboots
         Serial.println("Touch control ENABLED.");
         publishStatus();   // ADDED
         return;
@@ -834,6 +875,7 @@ void text_write_callback(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* dat
     if (value.equalsIgnoreCase("TOUCH_OFF"))
     {
         touchControlEnabled = false;
+        save_touch_config(false);  // TAP FIX: remembered across reboots
         Serial.println("Touch control DISABLED.");
         publishStatus();   // ADDED
         return;
@@ -1079,8 +1121,6 @@ bool setup_pdm()
 
     PDM.onReceive(onPDMdata);
     PDM.setBufferSize(CHUNK_SIZE);
-    PDM.setGain(pdmGain);        // mic volume (MIC_PDM_GAIN unless changed with GAIN)
-
     if (!PDM.begin(1, SAMPLE_RATE))   // mono, 16 kHz
     {
         Serial.println("PDM init failed!");
@@ -1088,8 +1128,15 @@ bool setup_pdm()
         return false;
     }
 
+    // MIC FIX (2026-12-11): mic volume AFTER begin(). The Seeed core's
+    // PDM.begin() calls setGain(DEFAULT_PDM_GAIN = 20, i.e. -10 dB), so a
+    // setGain() before it was overwritten: the mic ran 20 dB quieter than
+    // MIC_PDM_GAIN, on every boot and every wake. People a metre or two away
+    // ended up far below a phone playing next to the pendant.
+    PDM.setGain(pdmGain);        // mic volume (MIC_PDM_GAIN unless changed with GAIN)
+
     pdmRunning = true;
-    Serial.println("PDM mic started.");
+    Serial.printf("PDM mic started (gain %d/80, %+.1f dB).\n", pdmGain, (pdmGain - 40) * 0.5);
     return true;
 }
 
@@ -1116,6 +1163,7 @@ void stop_pdm()
 //   ID?                 every identifier as one JSON line
 //   NAME <text> | NAME- advertised name / back to default
 //   LOCK ON|OFF|?       secure link (applied at next boot)
+//   CHGOFS <mV>         VBAT correction while charging (0..400)
 //   UNBOND              forget every bonded phone
 //   REBOOT              restart
 // ================================================================
@@ -1304,6 +1352,17 @@ void handleSerialProvisioning()
             continue;
         }
 
+        if (line.startsWith("CHGOFS ") || line.startsWith("chgofs "))
+        {
+            int mv = line.substring(7).toInt();
+            if (mv < 0 || mv > 400) { Serial.println("CHGOFS: range 0..400 mV"); continue; }
+            chargeOffsetMv = mv;
+            uint8_t b[2] = { (uint8_t)(mv & 0xFF), (uint8_t)(mv >> 8) };
+            fs_write_small("/chgofs.cfg", b, 2);
+            Serial.printf("CHGOFS: %d mV\n", mv);
+            continue;
+        }
+
         if (line.equalsIgnoreCase("UNBOND"))
         {
             clear_all_bonds("serial UNBOND");
@@ -1353,6 +1412,7 @@ void setup_ble()
     // ADDED: the name given over USB (NAME ...), else DEFAULT_NAME.
     load_name();
     load_lock();
+    load_charge_offset();
     read_chip_id();
     Bluefruit.setName(advertisedName());
 
@@ -1558,24 +1618,32 @@ void bleSendTask(void* pvParameters)
 
             size_t offset = 0;
 
+            // AUDIO FIX: room for the sequence byte inside each notification.
+            size_t maxAudio = (maxPayload > AUDIO_SEQ_HEADER + 1)
+                              ? (maxPayload - AUDIO_SEQ_HEADER) : 1;
+            uint8_t txBuf[AUDIO_CHUNK_PAYLOAD + AUDIO_SEQ_HEADER];
+
             while (offset < chunk.len)
             {
                 if (!deviceConnected || lowPowerMode) break;
 
                 size_t currentLen =
-                    (chunk.len - offset < maxPayload)
+                    (chunk.len - offset < maxAudio)
                     ? (chunk.len - offset)
-                    : maxPayload;
+                    : maxAudio;
 
-                bool sent = pAudioCharacteristic.notify(chunk.data + offset, currentLen);
+                txBuf[0] = audioSeq;
+                memcpy(txBuf + AUDIO_SEQ_HEADER, chunk.data + offset, currentLen);
+                bool sent = pAudioCharacteristic.notify(txBuf, currentLen + AUDIO_SEQ_HEADER);
 
                 if (!sent)
                 {
-                    
+
                     vTaskDelay(pdMS_TO_TICKS(2));
-                    continue;
+                    continue;   // same sequence number on the retry
                 }
 
+                audioSeq++;
                 offset += currentLen;
             }
 
@@ -1623,6 +1691,31 @@ void configureTouchWakeup()
     Serial.println("Touch pin configured (D1). SoftDevice auto-wakes on GPIO activity.");
 }
 
+// TAP FIX: STATUS for a double tap, with the gesture appended to the
+// notification only (";DTAP" on wake). The AuraONE app (v4 protocol) opens a
+// recording only when it hears ";DTAP"; a bare "WAKE" followed by audio is
+// read as "audio nobody asked for" and the app sends SLEEP straight back -
+// the pendant woke for a moment and fell asleep again. The READ value never
+// carries the marker. Also records the plain state as published, so
+// publishStatusIfChanged() in loop() does not send it a second time.
+void publishTapStatus(const char* marker)
+{
+    char buf[40];
+    buildStatus(buf, sizeof(buf));
+    strncpy(lastPublishedStatus, buf, sizeof(lastPublishedStatus) - 1);
+    pStatusCharacteristic.write(buf);   // READ value, no marker
+
+    if (!deviceConnected) return;
+
+    if (marker != NULL) strncat(buf, marker, sizeof(buf) - strlen(buf) - 1);
+    if (pStatusCharacteristic.notifyEnabled(activeConnHandle))
+    {
+        pStatusCharacteristic.notify(activeConnHandle, buf);
+    }
+    Serial.print("STATUS -> ");
+    Serial.println(buf);
+}
+
 void handleTouchControl()
 {
     if (!touchControlEnabled)   // APK se disable kiya hua hai -> touch bilkul ignore
@@ -1641,12 +1734,14 @@ void handleTouchControl()
         Serial.println("DOUBLE TAP -> SLEEP");
         lowPowerMode = true;
         powerTransitionPending = true;
+        publishTapStatus(NULL);       // TAP FIX: "SLEEP;..." -> app closes + saves the recording
     }
     else
     {
         Serial.println("DOUBLE TAP -> WAKE");
         lowPowerMode = false;
         wakeRequested = true;
+        publishTapStatus(";DTAP");    // TAP FIX: app starts a recording on ;DTAP
     }
 }
 
@@ -1904,6 +1999,8 @@ void setup()
     // TOUCH
     // ------------------------------------------------------------
 
+    load_touch_config();   // TAP FIX: ON unless the app saved TOUCH_OFF
+    Serial.println(touchControlEnabled ? "Touch control: ENABLED (saved)" : "Touch control: DISABLED (saved TOUCH_OFF)");
     configureTouchWakeup();
     delay(1000);
 
