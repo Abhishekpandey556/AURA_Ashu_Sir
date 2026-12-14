@@ -159,7 +159,7 @@ volatile bool touchWakeArmed = true;
 // and NO LONGER sends TOUCH_ON on connect (it expects the pendant to remember
 // it). With the old default (false, not saved) every double tap was thrown
 // away after each boot. TOUCH_OFF from the app is still obeyed and saved.
-volatile bool touchControlEnabled = true;
+volatile bool touchControlEnabled = false;
 unsigned long lastTouchEvent = 0;
 const unsigned long TOUCH_DEBOUNCE_MS = 300;
 
@@ -332,7 +332,9 @@ void load_charge_offset()
 void load_touch_config()
 {
     uint8_t b = 1;
-    touchControlEnabled = (fs_read_small("/touch.cfg", &b, 1) == 1) ? (b != 0) : true;
+   //touchControlEnabled = (fs_read_small("/touch.cfg", &b, 1) == 1) ? (b != 0) : true;
+
+    touchControlEnabled = (fs_read_small("/touch.cfg", &b, 1) == 1) ? (b != 0) : false;
 }
 void save_touch_config(bool v) { uint8_t b = v ? 1 : 0; fs_write_small("/touch.cfg", &b, 1); }
 
